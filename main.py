@@ -1,4 +1,5 @@
 import os
+import re
 from dotenv import load_dotenv
 from langchain_groq import ChatGroq
 from langchain_core.prompts import ChatPromptTemplate
@@ -9,8 +10,10 @@ load_dotenv()
 
 # ---------- settings ----------
 K = 8  # how many reviews to retrieve
+FETCH_K = 30  # candidate pool that MMR picks from
+LAMBDA_MULT = 0.5  # 1.0 = pure relevance, 0.0 = max diversity
 MIN_RELEVANCE = 0.3  # reviews scoring below this are ignored (tune it, see notes)
-SHOW_SCORES = True  # print relevance scores to help tune MIN_RELEVANCE
+SHOW_SCORES = False  # print relevance scores to help tune MIN_RELEVANCE
 
 # ---------- model ----------
 model = ChatGroq(
@@ -44,22 +47,48 @@ Answer:
 prompt = ChatPromptTemplate.from_template(template)
 chain = prompt | model | StrOutputParser()
 
+# ---------- retrieval ----------
+NEGATIVE = r"\b(complain|complaint|bad|negative|unhappy|worst|problem|disappoint|issue|dislike|terrible)"
+POSITIVE = r"\b(best|praise|positive|love|favorite|favourite|happy|recommend|amazing|excellent)"
 
-# change reviews in string LLM friendly
-def format_reviews(docs):
-    """Give every review a number so the model can cite it."""
-    lines = []
-    for i, doc in enumerate(docs, start=1):
-        rating = doc.metadata.get("rating")
-        date = doc.metadata.get("date")
-        lines.append(f"[{i}] (rating: {rating}/5, date: {date}) {doc.page_content}")
-    return "\n".join(lines)
+
+def detect_rating_filter(question):
+    """Turn words in the question into a rating filter for Chroma."""
+    q = question.lower()
+    is_neg = re.search(NEGATIVE, q) is not None
+    is_pos = re.search(POSITIVE, q) is not None
+    if is_neg and not is_pos:
+        return {"rating": {"$lte": 2}}
+    if is_pos and not is_neg:
+        return {"rating": {"$gte": 4}}
+    return None
 
 
 def retrieve(question):
-    """Retrieve reviews and drop the ones that are not relevant enough."""
-    results = vector_store.similarity_search_with_relevance_scores(question, k=K)
-    return [(doc, score) for doc, score in results if score >= MIN_RELEVANCE], results
+    where = detect_rating_filter(question)
+
+    # relevance gate: is there anything related to the question at all?
+    top = vector_store.similarity_search_with_relevance_scores(
+        question, k=1, filter=where
+    )
+    if not top or top[0][1] < MIN_RELEVANCE:
+        return [], where
+
+    # MMR: relevant AND diverse results
+    docs = vector_store.max_marginal_relevance_search(
+        question, k=K, fetch_k=FETCH_K, lambda_mult=LAMBDA_MULT, filter=where
+    )
+    return docs, where
+
+
+def format_reviews(docs):
+    lines = []
+    for i, doc in enumerate(docs, start=1):
+        lines.append(
+            f"[{i}] (rating: {doc.metadata.get('rating')}/5, "
+            f"date: {doc.metadata.get('date')}) {doc.page_content}"
+        )
+    return "\n".join(lines)
 
 
 while True:
@@ -72,31 +101,24 @@ while True:
     if not question:
         continue
 
-    relevant, all_results = retrieve(question)
+    docs, where = retrieve(question)
+    if where:
+        print(f"(filter applied: {where})")
 
-    if SHOW_SCORES:
-        print("Retrieval scores:", [round(score, 2) for _, score in all_results])
-
-    if not relevant:
+    if not docs:
         print("I don't have enough information in the reviews to answer that.")
         continue
-
-    docs = [doc for doc, _ in relevant]
 
     try:
         answer = chain.invoke({"reviews": format_reviews(docs), "question": question})
     except Exception as e:
-        print(
-            f"Could not get an answer from the AI service ({type(e).__name__}). "
-            "If this is a rate limit, wait a moment and try again."
-        )
+        print(f"Could not get an answer from the AI service ({type(e).__name__}). "
+              "If this is a rate limit, wait a moment and try again.")
         continue
 
     print(answer)
 
     print("\nSources:")
-    for i, (doc, score) in enumerate(relevant, start=1):
-        print(
-            f"[{i}] rating={doc.metadata.get('rating')} | "
-            f"date={doc.metadata.get('date')} | {doc.page_content[:90]}..."
-        )
+    for i, doc in enumerate(docs, start=1):
+        print(f"[{i}] rating={doc.metadata.get('rating')} | "
+              f"date={doc.metadata.get('date')} | {doc.page_content[:90]}...")
